@@ -1,0 +1,169 @@
+name: Release
+
+# Builds the Minion web runtime from minion-js (private, read through the MINION_JS_DEPLOY_KEY
+# deploy key) and publishes minion-web-runtime.zip with SHA256SUMS under v<minion-js version>,
+# the URL `minion setup web` downloads.
+#
+# workflow_dispatch builds one ref. The daily schedule builds every v* tag of minion-js that has
+# no release here yet, with the SDK pins of that tag (tools/ci/sdk-pins.mjs).
+
+on:
+    workflow_dispatch:
+        inputs:
+            ref:
+                description: minion-js ref to build (branch, tag or commit)
+                required: true
+                default: main
+            version:
+                description: Release version without the v (package.json's at the ref by default)
+                required: false
+            impeller_url:
+                description: impeller-sdk-wasm32.zip URL (the ref's scripts/impeller-sdk.mjs pin by default)
+                required: false
+            impeller_sha256:
+                description: SHA-256 of that zip (required with impeller_url)
+                required: false
+            stop_after:
+                description: Stop after this step without publishing (dry run)
+                type: choice
+                default: publish
+                options: [impeller, build, publish]
+    schedule:
+        - cron: '17 4 * * *'
+
+permissions:
+    contents: read
+
+concurrency:
+    group: release
+    cancel-in-progress: false
+
+jobs:
+    plan:
+        runs-on: ubuntu-latest
+        outputs:
+            builds: ${{ steps.plan.outputs.builds }}
+        steps:
+            - id: plan
+              env:
+                  GH_TOKEN: ${{ github.token }}
+                  DEPLOY_KEY: ${{ secrets.MINION_JS_DEPLOY_KEY }}
+                  EVENT: ${{ github.event_name }}
+                  REF: ${{ inputs.ref }}
+              run: |
+                  if [ "$EVENT" = workflow_dispatch ]; then
+                      jq -cn --arg ref "$REF" '[{ref: $ref}]' > builds.json
+                  else
+                      key=$(mktemp)
+                      trap 'rm -f "$key"' EXIT
+                      printf '%s\n' "$DEPLOY_KEY" > "$key"
+                      export GIT_SSH_COMMAND="ssh -i $key -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new"
+                      gh release list -R "$GITHUB_REPOSITORY" -L 1000 --json tagName --jq '.[].tagName' | sort > released
+                      git ls-remote --tags --refs git@github.com:minion-js/minion-js.git 'v*' |
+                          sed 's#.*refs/tags/##' | sort > tags
+                      comm -23 tags released | jq -Rcn '[inputs | select(length > 0) | {ref: .}]' > builds.json
+                  fi
+                  cat builds.json
+                  echo "builds=$(cat builds.json)" >> "$GITHUB_OUTPUT"
+
+    build:
+        needs: plan
+        if: needs.plan.outputs.builds != '[]'
+        runs-on: ubuntu-latest
+        permissions:
+            contents: write
+        strategy:
+            fail-fast: false
+            max-parallel: 1
+            matrix:
+                include: ${{ fromJSON(needs.plan.outputs.builds) }}
+        steps:
+            - uses: actions/checkout@v4
+              with:
+                  repository: minion-js/minion-js
+                  ref: ${{ matrix.ref }}
+                  ssh-key: ${{ secrets.MINION_JS_DEPLOY_KEY }}
+                  path: minion-js
+
+            - uses: actions/setup-node@v4
+              with:
+                  node-version: 24
+
+            - name: Pins
+              working-directory: minion-js
+              env:
+                  INPUT_VERSION: ${{ inputs.version }}
+                  INPUT_IMPELLER_URL: ${{ inputs.impeller_url }}
+                  INPUT_IMPELLER_SHA256: ${{ inputs.impeller_sha256 }}
+              run: |
+                  if [ -n "$INPUT_IMPELLER_URL" ]; then
+                      node tools/ci/sdk-pins.mjs --allow-unpinned > "$RUNNER_TEMP/pins"
+                      echo "IMPELLER_WASM32_URL=$INPUT_IMPELLER_URL" >> "$RUNNER_TEMP/pins"
+                      echo "IMPELLER_WASM32_SHA256=$INPUT_IMPELLER_SHA256" >> "$RUNNER_TEMP/pins"
+                  else
+                      node tools/ci/sdk-pins.mjs > "$RUNNER_TEMP/pins"
+                  fi
+                  if [ -n "$INPUT_VERSION" ]; then echo "MINION_VERSION=$INPUT_VERSION" >> "$RUNNER_TEMP/pins"; fi
+                  cat "$RUNNER_TEMP/pins"
+                  cat "$RUNNER_TEMP/pins" >> "$GITHUB_ENV"
+
+            - name: impeller-sdk-wasm32
+              run: |
+                  [[ "$IMPELLER_WASM32_SHA256" =~ ^[0-9a-f]{64}$ ]] || { echo "Bad impeller SHA-256"; exit 1; }
+                  curl -fsSL "$IMPELLER_WASM32_URL" -o "$RUNNER_TEMP/impeller.zip"
+                  echo "$IMPELLER_WASM32_SHA256  $RUNNER_TEMP/impeller.zip" | sha256sum -c -
+                  unzip -q "$RUNNER_TEMP/impeller.zip" -d "$RUNNER_TEMP/impeller"
+
+            - if: inputs.stop_after == 'impeller'
+              run: echo "Dry run stopped after the impeller download." && exit 0
+
+            - if: inputs.stop_after != 'impeller'
+              uses: actions/checkout@v4
+              with:
+                  repository: emscripten-core/emsdk
+                  ref: ${{ env.EMSDK_VERSION }}
+                  path: emsdk
+
+            - if: inputs.stop_after != 'impeller'
+              uses: pnpm/action-setup@v4
+              with:
+                  package_json_file: minion-js/package.json
+
+            - if: inputs.stop_after != 'impeller'
+              name: Build
+              working-directory: minion-js
+              run: |
+                  sudo apt-get install -y ninja-build
+                  ../emsdk/emsdk install "$EMSDK_VERSION"
+                  ../emsdk/emsdk activate "$EMSDK_VERSION"
+                  pnpm install --frozen-lockfile
+                  # Without --fonts, runtime-build.mjs downloads the pinned Roboto and Noto Color Emoji.
+                  node scripts/web/runtime-build.mjs --emsdk ../emsdk --impeller "$RUNNER_TEMP/impeller" \
+                      --out "$RUNNER_TEMP/web-runtime"
+                  mkdir -p "$RUNNER_TEMP/out"
+                  (cd "$RUNNER_TEMP/web-runtime" && zip -qr -X "$RUNNER_TEMP/out/minion-web-runtime.zip" .)
+                  cd "$RUNNER_TEMP/out"
+                  sha256sum minion-web-runtime.zip > SHA256SUMS
+                  cat SHA256SUMS
+
+            - if: inputs.stop_after != 'impeller'
+              uses: actions/upload-artifact@v4
+              with:
+                  name: minion-web-runtime-${{ env.MINION_VERSION }}
+                  path: ${{ runner.temp }}/out
+
+            - if: inputs.stop_after != 'impeller' && inputs.stop_after != 'build'
+              name: Publish
+              env:
+                  GH_TOKEN: ${{ github.token }}
+                  REF: ${{ matrix.ref }}
+              run: |
+                  tag="v$MINION_VERSION"
+                  cd "$RUNNER_TEMP/out"
+                  if gh release view "$tag" -R "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+                      gh release upload "$tag" minion-web-runtime.zip SHA256SUMS -R "$GITHUB_REPOSITORY" --clobber
+                  else
+                      gh release create "$tag" minion-web-runtime.zip SHA256SUMS -R "$GITHUB_REPOSITORY" \
+                          --title "$tag" \
+                          --notes "Minion web runtime $MINION_VERSION, built from minion-js $REF with impeller-sdk-wasm32 $IMPELLER_WASM32_URL (SHA-256 $IMPELLER_WASM32_SHA256) and Emscripten $EMSDK_VERSION."
+                  fi
