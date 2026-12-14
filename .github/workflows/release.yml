@@ -53,6 +53,10 @@ jobs:
               run: |
                   if [ "$EVENT" = workflow_dispatch ]; then
                       jq -cn --arg ref "$REF" '[{ref: $ref}]' > builds.json
+                  elif [ -z "$DEPLOY_KEY" ]; then
+                      # Without the key the private minion-js repository can't be read; skip quietly.
+                      echo "::notice::The MINION_JS_DEPLOY_KEY secret is not set; the scheduled release is skipped."
+                      echo '[]' > builds.json
                   else
                       key=$(mktemp)
                       trap 'rm -f "$key"' EXIT
