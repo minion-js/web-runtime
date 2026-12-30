@@ -12,9 +12,17 @@ https://github.com/minion-js/web-runtime/releases/download/v<version>/SHA256SUMS
 
 ## Contents
 
-`minion-web-runtime.zip` holds `minion-runtime.js`, `minion-worker.js`, `minion-js-worker.js`,
-`minion-qr.js` with `zxing_reader.wasm`, `minion-native.mjs`, `minion-native.wasm` and `fonts/`
-(Roboto and Noto Color Emoji from google/fonts at a pinned commit).
+| Files in `minion-web-runtime.zip`   | Purpose                                                                         |
+| ----------------------------------- | ------------------------------------------------------------------------------- |
+| `minion.js`                         | The page host                                                                   |
+| `render-worker.js`, `app-worker.js` | The workers of the runtime                                                      |
+| `engine.mjs`, `engine.wasm`         | The WebAssembly runtime and its loader                                          |
+| `qr.js`, `qr.wasm`                  | The QR code reader for `CameraView`, loaded on the first scan                   |
+| `icu/`                              | Word dictionaries, loaded when a language needs one                             |
+| `fonts/`                            | Roboto, Noto Color Emoji and Minion UI, the default font in browsers on Windows |
+
+The zip also holds the licences of the bundled components. Release `v0.0.4` has older file names.
+minion-js 0.0.4 installs `v0.0.4-web.2`.
 
 ## Building
 
